@@ -1,10 +1,10 @@
 use axum_extra::extract::cookie::Key;
-use password_auth::verify_password;
+use password_auth::{generate_hash, verify_password};
 use sqlx::SqlitePool;
 
 use super::{AuthError, Credentials, queries};
 use crate::models::user::User;
-use crate::security::password_hashing::PasswordHashingLimiter;
+use crate::security::password_hashing::{PasswordHashingError, PasswordHashingLimiter};
 
 #[derive(Clone)]
 pub struct Authenticator {
@@ -51,6 +51,22 @@ impl Authenticator {
             })
             .await?;
         Ok(verified_user)
+    }
+
+    pub async fn hash_password(&self, password: String) -> Result<String, PasswordHashingError> {
+        self.hashing_limiter
+            .run(move || generate_hash(&password))
+            .await
+    }
+
+    pub async fn password_matches(
+        &self,
+        password: String,
+        stored_hash: String,
+    ) -> Result<bool, PasswordHashingError> {
+        self.hashing_limiter
+            .run(move || verify_password(&password, &stored_hash).is_ok())
+            .await
     }
 }
 

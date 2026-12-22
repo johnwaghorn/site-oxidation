@@ -1,9 +1,7 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use password_auth::generate_hash;
 use sqlx::SqlitePool;
-use tokio::task;
 
 use super::params::{ListUsersParams, ListUsersQuery};
 use super::queries;
@@ -13,11 +11,13 @@ use super::rules;
 use crate::api::action_log::{id_or_none, log_action_by_user, log_refused_action_by_user};
 use crate::api::admin::responses::SuccessResponse;
 use crate::api::errors::{
-    ApiError, ApiErrorResponse, foreign_key_err, internal_err, unique_conflict_err,
+    ApiError, ApiErrorResponse, foreign_key_err, internal_err, password_hashing_err,
+    unique_conflict_err,
 };
 use crate::api::extractors::{DeferredJsonPayload, JsonPayload, RequireAdmin};
 use crate::api::pagination::{PaginatedResponse, PaginationParams};
 use crate::api::search::{SearchParams, normalise_search};
+use crate::auth::Authenticator;
 use crate::models::user::UserRole;
 use crate::security::password::{validate_password_bounds, validate_password_not_username};
 use crate::state::AdminLimiter;
@@ -81,6 +81,7 @@ pub async fn list_users(
         (status = 422, description = "Validation error (e.g. missing team for a non-admin user)", body = ApiError),
         (status = 429, description = "Too many admin actions", body = ApiError),
         (status = 500, description = "Internal server error", body = ApiError),
+        (status = 503, description = "Too many passwords being checked at once", body = ApiError),
     ),
     tag = "admin/users",
     security(("session_cookie" = [])),
@@ -89,6 +90,7 @@ pub async fn create_user(
     RequireAdmin(admin): RequireAdmin,
     State(pool): State<SqlitePool>,
     State(AdminLimiter(limiter)): State<AdminLimiter>,
+    State(authenticator): State<Authenticator>,
     payload: DeferredJsonPayload<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<CreateUserResponse>), ApiErrorResponse> {
     let limiter_key = format!("create_user:{}", admin.id);
@@ -103,10 +105,10 @@ pub async fn create_user(
     validate_password_not_username(&payload.password, payload.username.as_str())?;
     let team_id = rules::resolve_team_for_role(&pool, payload.role, payload.team_id).await?;
 
-    let password = payload.password;
-    let hash = task::spawn_blocking(move || generate_hash(&password))
+    let hash = authenticator
+        .hash_password(payload.password)
         .await
-        .map_err(|e| internal_err("Failed to hash password", e))?;
+        .map_err(|e| password_hashing_err("Failed to hash password", e))?;
     let role_str = match payload.role {
         UserRole::Admin => "admin",
         UserRole::User => "user",
@@ -277,6 +279,7 @@ pub async fn delete_user(
         (status = 422, description = "Password validation failed", body = ApiError),
         (status = 429, description = "Too many admin actions", body = ApiError),
         (status = 500, description = "Internal server error", body = ApiError),
+        (status = 503, description = "Too many passwords being checked at once", body = ApiError),
     ),
     tag = "admin/users",
     security(("session_cookie" = [])),
@@ -285,6 +288,7 @@ pub async fn reset_password(
     RequireAdmin(admin): RequireAdmin,
     State(pool): State<SqlitePool>,
     State(AdminLimiter(limiter)): State<AdminLimiter>,
+    State(authenticator): State<Authenticator>,
     Path(id): Path<i64>,
     payload: DeferredJsonPayload<ResetPasswordRequest>,
 ) -> Result<Json<SuccessResponse>, ApiErrorResponse> {
@@ -301,10 +305,10 @@ pub async fn reset_password(
     }
     let payload = payload.validated()?;
     validate_password_bounds(&payload.temp_password)?;
-    let password = payload.temp_password;
-    let hash = task::spawn_blocking(move || generate_hash(&password))
+    let hash = authenticator
+        .hash_password(payload.temp_password)
         .await
-        .map_err(|e| internal_err("Failed to hash password", e))?;
+        .map_err(|e| password_hashing_err("Failed to hash password", e))?;
     let target_username: Option<String> =
         sqlx::query_scalar(queries::RESET_PASSWORD_RETURNING_USERNAME)
             .bind(&hash)

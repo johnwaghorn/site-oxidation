@@ -1,14 +1,13 @@
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
-use password_auth::generate_hash;
 use sqlx::SqlitePool;
 use std::net::SocketAddr;
-use tokio::task;
 
 use super::queries;
 use super::responses::{BootstrapResponse, SetupStatus};
-use crate::api::errors::{ApiError, ApiErrorResponse, internal_err};
+use crate::api::errors::{ApiError, ApiErrorResponse, internal_err, password_hashing_err};
+use crate::auth::Authenticator;
 use crate::config::AppConfig;
 use crate::security::ip::is_private_ip;
 
@@ -39,6 +38,7 @@ pub async fn status(State(pool): State<SqlitePool>) -> Result<Json<SetupStatus>,
         (status = 403, description = "Not from trusted network", body = ApiError),
         (status = 409, description = "Setup already completed", body = ApiError),
         (status = 500, description = "Internal server error", body = ApiError),
+        (status = 503, description = "Too many passwords being checked at once", body = ApiError),
     ),
     tag = "setup",
 )]
@@ -46,6 +46,7 @@ pub async fn bootstrap(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(pool): State<SqlitePool>,
     State(config): State<AppConfig>,
+    State(authenticator): State<Authenticator>,
 ) -> Result<(StatusCode, Json<BootstrapResponse>), ApiErrorResponse> {
     let client_ip = addr.ip();
     let is_trusted = is_private_ip(&client_ip) || config.bootstrap_trusted_ips.contains(&client_ip);
@@ -67,7 +68,7 @@ pub async fn bootstrap(
         .execute(&mut *conn)
         .await
         .map_err(|e| internal_err("Failed to begin bootstrap transaction", e))?;
-    let result = do_bootstrap(&mut conn).await;
+    let result = do_bootstrap(&mut conn, &authenticator).await;
     if result.is_err() {
         sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
     } else {
@@ -81,6 +82,7 @@ pub async fn bootstrap(
 
 async fn do_bootstrap(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    authenticator: &Authenticator,
 ) -> Result<(StatusCode, Json<BootstrapResponse>), ApiErrorResponse> {
     let count: i64 = sqlx::query_scalar(queries::COUNT_USERS)
         .fetch_one(&mut **conn)
@@ -90,10 +92,10 @@ async fn do_bootstrap(
         return Err(ApiErrorResponse::conflict("Setup already completed"));
     }
     let password = generate_random_password()?;
-    let password_for_hash = password.clone();
-    let hash = task::spawn_blocking(move || generate_hash(&password_for_hash))
+    let hash = authenticator
+        .hash_password(password.clone())
         .await
-        .map_err(|e| internal_err("Failed to hash bootstrap password", e))?;
+        .map_err(|e| password_hashing_err("Failed to hash bootstrap password", e))?;
     sqlx::query(queries::INSERT_ADMIN)
         .bind(&hash)
         .execute(&mut **conn)

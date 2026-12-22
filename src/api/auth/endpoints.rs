@@ -2,7 +2,6 @@ use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum_extra::extract::cookie::SignedCookieJar;
-use password_auth::{generate_hash, verify_password};
 use sqlx::SqlitePool;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,14 +11,13 @@ use super::responses::{
     ChangePasswordSuccess, LoginSuccess, MeSuccess, UpdateThemePreferenceSuccess, UserTeam,
 };
 use crate::api::action_log::{log_action_by_user, log_refused_action_by_user};
-use crate::api::errors::{ApiError, ApiErrorResponse, internal_err};
+use crate::api::errors::{ApiError, ApiErrorResponse, internal_err, password_hashing_err};
 use crate::api::extractors::{JsonPayload, RequireAuth};
-use crate::auth::{AuthError, AuthSession, Credentials};
+use crate::auth::{AuthError, AuthSession, Authenticator, Credentials};
 use crate::models::user::UserRole;
 use crate::security::password::{
     validate_password_bounds, validate_password_changed, validate_password_not_username,
 };
-use crate::security::password_hashing::PasswordHashingError;
 use crate::security::rate_limit::LoginRateLimiter;
 
 #[utoipa::path(
@@ -54,12 +52,7 @@ pub async fn login(
         .authenticate(creds)
         .await
         .map_err(|e| match e {
-            AuthError::PasswordHashing(PasswordHashingError::Busy) => {
-                ApiErrorResponse::from_status(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "The server is busy checking other passwords. Please try again in a moment.",
-                )
-            }
+            AuthError::PasswordHashing(e) => password_hashing_err("Authentication failed", e),
             e => internal_err("Authentication failed", e),
         })?;
     let user = if let Some(user) = user {
@@ -200,25 +193,24 @@ pub async fn update_theme_preference(
         (status = 409, description = "Account changed while the request was in flight", body = ApiError),
         (status = 422, description = "Password validation failed", body = ApiError),
         (status = 500, description = "Internal server error", body = ApiError),
+        (status = 503, description = "Too many passwords being checked at once", body = ApiError),
     ),
     tag = "auth",
     security(("session_cookie" = [])),
 )]
 pub async fn change_password(
     RequireAuth(user): RequireAuth,
+    State(authenticator): State<Authenticator>,
     auth_session: AuthSession,
     JsonPayload(payload): JsonPayload<ChangePasswordRequest>,
 ) -> Result<(SignedCookieJar, Json<ChangePasswordSuccess>), ApiErrorResponse> {
     validate_password_bounds(&payload.new_password)?;
     validate_password_not_username(&payload.new_password, &user.username)?;
     validate_password_changed(&payload.new_password, &payload.current_password)?;
-    let current_password = payload.current_password;
-    let stored_hash = user.password.clone();
-    let is_valid = tokio::task::spawn_blocking(move || {
-        verify_password(&current_password, &stored_hash).is_ok()
-    })
-    .await
-    .map_err(|e| internal_err("Failed to verify current password", e))?;
+    let is_valid = authenticator
+        .password_matches(payload.current_password, user.password.clone())
+        .await
+        .map_err(|e| password_hashing_err("Failed to verify current password", e))?;
     if !is_valid {
         log_refused_action_by_user!(
             user,
@@ -226,10 +218,10 @@ pub async fn change_password(
         );
         return Err(ApiErrorResponse::unauthorized());
     }
-    let new_password = payload.new_password;
-    let new_hash = tokio::task::spawn_blocking(move || generate_hash(&new_password))
+    let new_hash = authenticator
+        .hash_password(payload.new_password)
         .await
-        .map_err(|e| internal_err("Failed to hash new password", e))?;
+        .map_err(|e| password_hashing_err("Failed to hash new password", e))?;
     let jar = auth_session
         .change_password(&user, &new_hash)
         .await

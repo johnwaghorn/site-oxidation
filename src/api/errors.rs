@@ -1,3 +1,4 @@
+use crate::security::password_hashing::PasswordHashingError;
 use axum::{
     Json,
     http::StatusCode,
@@ -131,6 +132,16 @@ where
 {
     tracing::error!("{msg}: {e}");
     ApiErrorResponse::internal(msg)
+}
+
+pub fn password_hashing_err(context: &str, e: PasswordHashingError) -> ApiErrorResponse {
+    match e {
+        PasswordHashingError::Busy => ApiErrorResponse::from_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The server is busy. Please try again in a moment.",
+        ),
+        e @ PasswordHashingError::Join(_) => internal_err(context, e),
+    }
 }
 
 pub fn unique_conflict_err(conflict_msg: &str, context: &str, e: sqlx::Error) -> ApiErrorResponse {

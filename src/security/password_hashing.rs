@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+const MAX_CONCURRENT_HASHES: usize = 2;
 const MAX_WAIT_FOR_HASHING_SLOT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
@@ -29,7 +30,7 @@ impl PasswordHashingLimiter {
 
     pub fn sized_for_this_machine() -> Self {
         let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        Self::new(cpus, MAX_WAIT_FOR_HASHING_SLOT)
+        Self::new(cpus.min(MAX_CONCURRENT_HASHES), MAX_WAIT_FOR_HASHING_SLOT)
     }
 
     pub async fn run<T, F>(&self, work: F) -> Result<T, PasswordHashingError>
