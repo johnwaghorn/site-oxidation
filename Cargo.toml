@@ -38,6 +38,12 @@ rstest = "0.29.0"
 tower = { version = "0.5", features = ["util"] }
 tracing-test = "0.2.6"
 
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 [lints.clippy]
 pedantic = "deny"
 unwrap_used = "deny"
