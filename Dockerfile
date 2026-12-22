@@ -14,6 +14,8 @@ RUN cargo build --release
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gosu tzdata && rm -rf /var/lib/apt/lists/*
+# Stop glibc holding on to freed memory
+ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072
 WORKDIR /app
 COPY --from=backend /app/target/release/site-oxidation .
 COPY --from=frontend /static ./static
