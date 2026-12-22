@@ -114,7 +114,7 @@ pub async fn run_due_site_checks(
         }
     };
     if sites.is_empty() {
-        tracing::info!("No sites due for a probe");
+        tracing::debug!("No sites due for a probe");
         return;
     }
     let initial_canary_verdict = run_and_record_canary(verifying_client, pool).await;
