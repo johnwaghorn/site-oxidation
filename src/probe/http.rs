@@ -70,7 +70,9 @@ async fn validate_expected_text(
     if needle.is_empty() {
         return Ok(());
     }
-    let mut body = Vec::with_capacity(body_size_limit_bytes.min(8_192));
+    let longest_partial_match = needle.len().saturating_sub(1);
+    let mut bytes_to_search = Vec::new();
+    let mut bytes_left_to_read = body_size_limit_bytes;
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         ProbeFailure::no_complete_response(bounded_error_message(&format!(
             "{RESPONSE_BODY_READ_ERROR_PREFIX} {error}"
@@ -79,14 +81,9 @@ async fn validate_expected_text(
         if chunk.is_empty() {
             continue;
         }
-        let remaining = body_size_limit_bytes.saturating_sub(body.len());
-        let search_from = body.len().saturating_sub(needle.len().saturating_sub(1));
-        let exceeds_limit = chunk.len() > remaining;
-        body.extend(chunk.iter().copied().take(remaining));
-        if body
-            .get(search_from..)
-            .is_some_and(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
-        {
+        let exceeds_limit = chunk.len() > bytes_left_to_read;
+        bytes_to_search.extend(chunk.iter().copied().take(bytes_left_to_read));
+        if contains_bytes(&bytes_to_search, needle) {
             return Ok(());
         }
         if exceeds_limit {
@@ -94,10 +91,23 @@ async fn validate_expected_text(
                 "{RESPONSE_BODY_LIMIT_EXCEEDED_PREFIX} of {body_size_limit_bytes} bytes before expected text was found"
             )));
         }
+        bytes_left_to_read = bytes_left_to_read.saturating_sub(chunk.len());
+        keep_last_bytes(&mut bytes_to_search, longest_partial_match);
     }
     Err(ProbeFailure::response_rejected(
         EXPECTED_TEXT_MISSING_MESSAGE.to_owned(),
     ))
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn keep_last_bytes(bytes: &mut Vec<u8>, count: usize) {
+    let surplus = bytes.len().saturating_sub(count);
+    bytes.drain(..surplus);
 }
 
 async fn validate_probe_response(
@@ -459,6 +469,37 @@ mod tests {
         };
         let result = check_url(&Client::new(), &chunked_url, &check, 1, 7, true).await;
         assert!(result.status.is_up());
+
+        let split_over_many_chunks_url = raw_response_url(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\npaddingh\r\n1\r\ne\r\n1\r\na\r\n4\r\nlthy\r\n0\r\n\r\n",
+        )
+        .await;
+        let result = check_url(
+            &Client::new(),
+            &split_over_many_chunks_url,
+            &check,
+            1,
+            14,
+            true,
+        )
+        .await;
+        assert!(result.status.is_up());
+        let result = check_url(
+            &Client::new(),
+            &raw_response_url(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\npaddingh\r\n1\r\ne\r\n1\r\na\r\n4\r\nlthy\r\n0\r\n\r\n",
+            )
+            .await,
+            &check,
+            1,
+            13,
+            true,
+        )
+        .await;
+        assert!(
+            result.status.is_down(),
+            "the limit counts every byte read, not just the bytes kept"
+        );
 
         let early_match_url = raw_response_url(
             b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nokmore",
