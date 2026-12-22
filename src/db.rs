@@ -4,6 +4,9 @@ use sqlx::sqlite::{
 };
 use std::path::Path;
 
+const MAX_CONNECTIONS: u32 = 3;
+const PAGE_CACHE_512_KIB: &str = "-512"; // the minus means KiB in SQLite land
+
 pub async fn init_db(database_path: &Path) -> Result<SqlitePool> {
     if let Some(parent) = database_path.parent() {
         std::fs::create_dir_all(parent)
@@ -14,9 +17,10 @@ pub async fn init_db(database_path: &Path) -> Result<SqlitePool> {
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
-        .foreign_keys(true);
+        .foreign_keys(true)
+        .pragma("cache_size", PAGE_CACHE_512_KIB);
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(MAX_CONNECTIONS)
         .connect_with(options)
         .await
         .with_context(|| {
