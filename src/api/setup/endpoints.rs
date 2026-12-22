@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
-use sqlx::SqlitePool;
+use sqlx::{SqliteExecutor, SqlitePool};
 use std::net::SocketAddr;
 
 use super::queries;
@@ -60,47 +60,27 @@ pub async fn bootstrap(
             "Bootstrap is restricted to local/private networks. Your IP is {client_ip}. Connect from a private network, add this IP to BOOTSTRAP_TRUSTED_IPS, or set BOOTSTRAP_REQUIRE_PRIVATE_IP=false if public bootstrap access is intentional."
         )));
     }
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|e| internal_err("Failed to acquire database connection", e))?;
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| internal_err("Failed to begin bootstrap transaction", e))?;
-    let result = do_bootstrap(&mut conn, &authenticator).await;
-    if result.is_err() {
-        sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
-    } else {
-        sqlx::query("COMMIT")
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| internal_err("Failed to commit bootstrap transaction", e))?;
-    }
-    result
-}
-
-async fn do_bootstrap(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
-    authenticator: &Authenticator,
-) -> Result<(StatusCode, Json<BootstrapResponse>), ApiErrorResponse> {
-    let count: i64 = sqlx::query_scalar(queries::COUNT_USERS)
-        .fetch_one(&mut **conn)
-        .await
-        .map_err(|e| internal_err("Failed to check user count during bootstrap", e))?;
-    if count > 0 {
-        return Err(ApiErrorResponse::conflict("Setup already completed"));
-    }
+    ensure_no_users_exist(&pool).await?;
     let password = generate_random_password()?;
     let hash = authenticator
         .hash_password(password.clone())
         .await
         .map_err(|e| password_hashing_err("Failed to hash bootstrap password", e))?;
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| internal_err("Failed to begin bootstrap transaction", e))?;
+    // Another setup request may have finished while this one was hashing.
+    ensure_no_users_exist(&mut *transaction).await?;
     sqlx::query(queries::INSERT_ADMIN)
         .bind(&hash)
-        .execute(&mut **conn)
+        .execute(&mut *transaction)
         .await
         .map_err(|e| internal_err("Failed to create admin user", e))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|e| internal_err("Failed to commit bootstrap transaction", e))?;
     tracing::info!("Bootstrap complete: admin user created");
     Ok((
         StatusCode::CREATED,
@@ -109,6 +89,17 @@ async fn do_bootstrap(
             password,
         }),
     ))
+}
+
+async fn ensure_no_users_exist(executor: impl SqliteExecutor<'_>) -> Result<(), ApiErrorResponse> {
+    let count: i64 = sqlx::query_scalar(queries::COUNT_USERS)
+        .fetch_one(executor)
+        .await
+        .map_err(|e| internal_err("Failed to check user count during bootstrap", e))?;
+    if count > 0 {
+        return Err(ApiErrorResponse::conflict("Setup already completed"));
+    }
+    Ok(())
 }
 
 fn generate_random_password() -> Result<String, ApiErrorResponse> {

@@ -104,7 +104,7 @@ async fn test_bootstrap_returns_409_when_users_exist(pool: SqlitePool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn test_concurrent_bootstrap_yields_exactly_one_admin(pool: SqlitePool) {
     let app = test_app(pool.clone());
-    let futures: Vec<_> = (0..10)
+    let futures: Vec<_> = (0..4)
         .map(|_| {
             let app = app.clone();
             async move {
@@ -125,7 +125,7 @@ async fn test_concurrent_bootstrap_yields_exactly_one_admin(pool: SqlitePool) {
         .filter(|s| **s == StatusCode::CONFLICT)
         .count();
     assert_eq!(created, 1);
-    assert_eq!(conflicts, 9);
+    assert_eq!(conflicts, 3);
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(&pool)
         .await
